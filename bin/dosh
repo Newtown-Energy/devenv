@@ -5,6 +5,7 @@
 SCRIPTNAME=`basename "$0"`
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 BASEDIR=$(dirname -- "$SCRIPT_DIR")
+CALLER_DIR=$PWD
 cd ${BASEDIR}/${PROJ_NAME}
 
 clone() {
@@ -240,6 +241,90 @@ rtac-status() {
     else
         echo "RTAC: no Modbus answer as unit ${unit} from ${rest#*:}"
     fi
+}
+
+# --- Building a worktree -----------------------------------------------------
+# Every git worktree of neems-core builds into its own folder of one shared
+# volume, kept under a size limit.  See "Building a Worktree" in the README.
+
+WORKTREE_PROJECT=newtown
+WORKTREE_IMAGE=${WORKTREE_PROJECT}-neems-api
+WORKTREE_CARGO_CACHE=${WORKTREE_PROJECT}_cargo-cache
+WORKTREE_TARGETS=neems-worktree-targets
+WORKTREE_RUSTUP=neems-worktree-rustup
+WORKTREE_LABEL=newtown.purpose=worktree-build
+WORKTREE_GRACE_MINUTES=${WORKTREE_GRACE_MINUTES:-10}
+MB_PER_GB=1024
+
+_worktree-key() {
+    local path=$1
+    echo "$(basename "$path")-$(printf '%s' "$path" | cksum | cut -d ' ' -f 1)${WORKTREE_BUILD_SLOT:+-$WORKTREE_BUILD_SLOT}"
+}
+
+_worktree-volumes() {
+    local volume
+    for volume in "$WORKTREE_TARGETS" "$WORKTREE_RUSTUP"; do
+        docker volume inspect "$volume" > /dev/null 2>&1 \
+            || docker volume create --label "$WORKTREE_LABEL" "$volume" > /dev/null
+    done
+}
+
+_worktree-bound() {
+    # Usage: _worktree-bound [KEY]
+    local max_gb=${WORKTREE_TARGETS_MAXSIZE_GB:-30}
+    local incremental_mb=${CARGO_INCREMENTAL_MAXSIZE_MB:-3072}
+    docker run --rm \
+        -v "$WORKTREE_TARGETS":/targets \
+        -v "${SCRIPT_DIR}/bound-worktree-targets":/bound-worktree-targets:ro \
+        --entrypoint bash "$WORKTREE_IMAGE" \
+        /bound-worktree-targets /targets "$((max_gb * MB_PER_GB))" "$incremental_mb" \
+        "$WORKTREE_GRACE_MINUTES" "${1:-}"
+}
+
+worktree-run() {
+    # Usage: worktree-run PATH COMMAND...
+    # Run a command in a neems-core worktree, e.g.
+    #   ./bin/dosh worktree-run ../neems-core-241 cargo test -p neems-data
+    if [ "$#" -lt 2 ] || ! (cd "$CALLER_DIR" && [ -d "$1" ]); then
+        echo "Usage: ./bin/dosh worktree-run PATH COMMAND..." >&2
+        exit 1
+    fi
+    local path
+    path=$(cd "$CALLER_DIR" && cd "$1" && pwd -P)
+    shift
+    local key
+    key=$(_worktree-key "$path")
+    _worktree-volumes || exit 1
+    docker run --rm -v "$WORKTREE_TARGETS":/targets --entrypoint bash "$WORKTREE_IMAGE" \
+        -c 'mkdir -p "/targets/$1" && touch "/targets/$1/.last-used"' _ "$key" \
+        || { echo "Error: couldn't prepare the build folder for $path" >&2; exit 1; }
+    _worktree-bound "$key"
+    local status=0
+    docker run --rm -i \
+        -v "$path":/usr/src/app \
+        --mount "type=volume,src=${WORKTREE_TARGETS},dst=/usr/src/app/target,volume-subpath=${key}" \
+        -v "$WORKTREE_CARGO_CACHE":/usr/local/cargo/registry \
+        -v "$WORKTREE_RUSTUP":/usr/local/rustup \
+        -w /usr/src/app \
+        --entrypoint bash "$WORKTREE_IMAGE" \
+        -c 'installed=$(flock /usr/local/rustup/.install-lock rustup toolchain install --no-self-update 2>&1) \
+            || { echo "$installed" >&2; exit 1; }
+            exec 9> target/.lock && flock -s 9 && touch target/.last-used && exec "$@"' _ "$@" \
+        || status=$?
+    _worktree-bound "$key"
+    exit "$status"
+}
+
+worktree-sweep() {
+    # Bring worktree builds under WORKTREE_TARGETS_MAXSIZE_GB now
+    _worktree-volumes
+    _worktree-bound
+}
+
+worktree-disk() {
+    # Report what each worktree's build folder is holding
+    docker run --rm -v "$WORKTREE_TARGETS":/targets --entrypoint bash "$WORKTREE_IMAGE" \
+        -c 'cd /targets && du -sh -- */ 2> /dev/null | sort -rh; echo "total: $(du -sh . | cut -f1)"'
 }
 
 # Run command.  Complain if the command isn't found.

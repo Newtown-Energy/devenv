@@ -225,6 +225,7 @@ Regenerate TypeScript types after:
 
 1. **Always check container status** before running commands
 2. **Use `docker compose exec`** for all build/test/development commands
+   - **In a git worktree of neems-core, use `./bin/dosh worktree-run PATH COMMAND...`** instead, never `docker run` with volumes of your own.  Those volumes are never cleaned up and once filled the Docker disk.  See "Building a Worktree" in the README.
 3. **Read docker-compose.yml** to understand service dependencies
 4. **Check Dockerfiles** to understand what tools are available in each container
 5. **Never assume** tools are installed on the host machine
