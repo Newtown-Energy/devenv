@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Usage: bound-worktree-targets TARGETS_DIR MAX_MB INCREMENTAL_MAX_MB GRACE_MINUTES [KEEP]
+#
+# Runs inside a container that mounts the shared worktree target volume at
+# TARGETS_DIR.  Each worktree builds into its own folder there.  Folders are
+# removed whole, least recently used first, until the volume is under MAX_MB.
+# KEEP, the folder about to be used, is never removed.  Neither is a folder a
+# build holds a lock on, or one used in the last GRACE_MINUTES.
+set -u
+
+targets=$1
+max_mb=$2
+incremental_max_mb=$3
+grace_minutes=$4
+keep=${5:-}
+
+LOCK=.lock
+LAST_USED=.last-used
+
+cd "$targets" || exit 1
+
+claim() {
+    exec 8> "$1/$LOCK" && flock -n -x 8
+}
+
+release() {
+    exec 8>&-
+}
+
+recently_used() {
+    [ -n "$(find "$1/$LAST_USED" -mmin "-$grace_minutes" 2> /dev/null)" ]
+}
+
+size_mb() {
+    du -sm "$1" 2> /dev/null | cut -f1
+}
+
+for folder in */; do
+    folder=${folder%/}
+    incremental=$folder/debug/incremental
+    [ -d "$incremental" ] || continue
+    if claim "$folder" && [ "$(size_mb "$incremental")" -gt "$incremental_max_mb" ]; then
+        echo "Clearing the incremental cache of $folder"
+        rm -rf "${incremental:?}"/*
+    fi
+    release
+done
+
+total=$(size_mb .)
+while read -r last_used; do
+    [ "$total" -le "$max_mb" ] && break
+    folder=$(dirname "$last_used")
+    [ "$folder" = "$keep" ] && continue
+    if claim "$folder" && ! recently_used "$folder"; then
+        freed=$(size_mb "$folder")
+        echo "Removing the build folder of $folder (${freed} MB)"
+        rm -rf "${folder:?}"
+        total=$((total - freed))
+    fi
+    release
+done < <(ls -1tr -- */"$LAST_USED" 2> /dev/null)
+
+if [ "$total" -gt "$max_mb" ]; then
+    echo "Worktree builds use ${total} MB, over the ${max_mb} MB limit, but every folder left is in use"
+fi

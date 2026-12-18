@@ -120,6 +120,27 @@ puts it back on the simulator, since the override lasts for that one command.
 - **On Linux the container can't reach the tunnel.** Containers there can't
   see the host's loopback. Set `REAL_RTAC_BIND` as `env.example` describes.
 
+### Building a Worktree
+
+The containers build the main `neems-core` checkout. To build or test a git
+worktree of it instead, run the command through `dosh`:
+
+```bash
+./bin/dosh worktree-run ../neems-core-241 cargo test -p neems-data
+```
+
+Do this rather than `docker run` with volumes of your own.  Every worktree
+builds into its own folder of one shared volume, `neems-worktree-targets`, so
+two worktrees can build at once.  The volume is kept under
+`WORKTREE_TARGETS_MAXSIZE_GB` (30 by default): before and after each run, the
+folders used least recently are removed until it fits.  A folder that is
+building, or was used in the last ten minutes, is never removed.
+
+- Set `WORKTREE_BUILD_SLOT` to give a run its own folder, to build the same
+  worktree twice at once, e.g. lint beside the tests.
+- `./bin/dosh worktree-disk` shows what each worktree's folder holds.
+- `./bin/dosh worktree-sweep` brings the volume under its limit now.
+
 ### How it Works
 
 - Source code is mounted as volumes into the containers
